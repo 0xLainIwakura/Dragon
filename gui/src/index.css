@@ -1,0 +1,196 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  background: #020810;
+  color: #c8d4e4;
+  font-family: "JetBrains Mono", monospace;
+  overflow: hidden;
+  height: 100vh;
+}
+
+#root {
+  height: 100vh;
+}
+
+/* ---- scrollbar ---- */
+::-webkit-scrollbar {
+  width: 5px;
+}
+::-webkit-scrollbar-track {
+  background: #020810;
+}
+::-webkit-scrollbar-thumb {
+  background: #152540;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #1e3a55;
+}
+
+input, select, textarea {
+  font-family: "JetBrains Mono", monospace;
+}
+
+::selection {
+  background: rgba(62, 138, 178, 0.3);
+}
+
+/* ---- subtle background grid for map area ---- */
+.bg-grid {
+  background-image:
+    linear-gradient(rgba(30, 58, 85, 0.07) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(30, 58, 85, 0.07) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+/* ---- dot grid for login ---- */
+.bg-dots {
+  background-image: radial-gradient(circle, rgba(62, 138, 178, 0.06) 1px, transparent 1px);
+  background-size: 30px 30px;
+}
+
+/* ---- glow effect for logo ---- */
+.logo-glow {
+  filter: drop-shadow(0 0 12px rgba(90, 191, 250, 0.25))
+          drop-shadow(0 0 40px rgba(62, 138, 178, 0.1));
+  transition: filter 0.4s ease;
+}
+.logo-glow:hover {
+  filter: drop-shadow(0 0 18px rgba(90, 191, 250, 0.4))
+          drop-shadow(0 0 60px rgba(62, 138, 178, 0.2));
+}
+
+/* ---- pulsing dot for alive status ---- */
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.5; transform: scale(0.85); }
+}
+.pulse-alive {
+  animation: pulse-dot 2s ease-in-out infinite;
+}
+
+/* ---- subtle glow for active selection ---- */
+@keyframes glow-border {
+  0%, 100% { box-shadow: 0 0 4px rgba(90, 191, 250, 0.1), inset 0 0 4px rgba(90, 191, 250, 0.03); }
+  50% { box-shadow: 0 0 8px rgba(90, 191, 250, 0.2), inset 0 0 8px rgba(90, 191, 250, 0.05); }
+}
+.glow-active {
+  animation: glow-border 3s ease-in-out infinite;
+}
+
+/* ---- fade-in animation for newly connected nodes ---- */
+@keyframes node-fade-in {
+  0%   { opacity: 0.15; }
+  40%  { opacity: 0.35; }
+  100% { opacity: 1; }
+}
+.node-connecting {
+  animation: node-fade-in 2.5s ease-out forwards;
+}
+.node-active {
+  transition: opacity 0.6s ease-in;
+}
+
+/* ---- animated dash for active edges ---- */
+@keyframes dash-flow {
+  to { stroke-dashoffset: -20; }
+}
+.edge-active {
+  animation: dash-flow 1.5s linear infinite;
+}
+
+/* ---- scanline effect for terminal (subtle) ---- */
+.scanline::after {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    0deg,
+    transparent,
+    transparent 2px,
+    rgba(0, 0, 0, 0.03) 2px,
+    rgba(0, 0, 0, 0.03) 4px
+  );
+  z-index: 1;
+}
+
+/* ---- header brand underline glow ---- */
+.brand-line {
+  background: linear-gradient(90deg,
+    transparent 0%,
+    rgba(62, 138, 178, 0.3) 20%,
+    rgba(90, 191, 250, 0.5) 50%,
+    rgba(62, 138, 178, 0.3) 80%,
+    transparent 100%
+  );
+  height: 1px;
+}
+
+/* ---- smooth transitions for interactive elements ---- */
+.btn-glow {
+  transition: all 0.2s ease;
+}
+.btn-glow:hover {
+  box-shadow: 0 0 10px rgba(62, 138, 178, 0.15);
+}
+
+/* ---- session card gradient on hover ---- */
+.session-card {
+  transition: all 0.2s ease;
+  position: relative;
+}
+.session-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(135deg, rgba(62, 138, 178, 0.03) 0%, transparent 60%);
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  pointer-events: none;
+}
+.session-card:hover::before {
+  opacity: 1;
+}
+
+/* ---- transport protocol badges ---- */
+.badge-tcp { border-left: 2px solid #3e8ab2; }
+.badge-http { border-left: 2px solid #2e9468; }
+.badge-https { border-left: 2px solid #2e9468; }
+.badge-dns { border-left: 2px solid #b88a30; }
+.badge-smb { border-left: 2px solid #8a5eb0; }
+
+/* ---- dialog backdrop blur ---- */
+.dialog-backdrop {
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+/* ---- input focus ring ---- */
+.input-dragon:focus {
+  border-color: rgba(62, 138, 178, 0.4);
+  box-shadow: 0 0 0 1px rgba(62, 138, 178, 0.1), 0 0 12px rgba(62, 138, 178, 0.06);
+}
+
+/* ---- tooltip arrow (unused for now but ready) ---- */
+.tooltip-arrow::before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: 10px;
+  width: 8px;
+  height: 8px;
+  background: #071020;
+  border-left: 1px solid rgba(21, 37, 64, 0.6);
+  border-bottom: 1px solid rgba(21, 37, 64, 0.6);
+  transform: rotate(45deg);
+}

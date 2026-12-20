@@ -4,7 +4,7 @@ project(dragon_server C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-add_compile_definitions(_GNU_SOURCE)
+add_compile_definitions(_GNU_SOURCE SERVER_BUILD)
 
 add_executable(server
     dragon_server.c
@@ -14,6 +14,8 @@ add_executable(server
     transport_http.c
     transport_https.c
     transport_dns.c
+    control_socket.c
+    task_queue.c
 )
 
 add_executable(keygen keygen.c)

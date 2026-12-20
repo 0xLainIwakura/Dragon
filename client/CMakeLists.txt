@@ -100,6 +100,7 @@ target_compile_options(client PRIVATE
     -O2 -s
     -fstack-protector-all
     -D_FORTIFY_SOURCE=2
+    -D_WIN32_WINNT=0x0600
 )
 
 target_link_options(client PRIVATE -static)
@@ -109,4 +110,5 @@ target_link_libraries(client PRIVATE
     winhttp ws2_32 iphlpapi
     crypt32 bcrypt ncrypt secur32
     ole32 oleaut32 gdi32
+    advapi32
 )

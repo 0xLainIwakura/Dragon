@@ -1,0 +1,21 @@
+server:
+  host: 0.0.0.0
+  port: 40056
+
+c2:
+  binary: server/build/server
+  socket: /tmp/dragon.sock
+
+mongodb:
+  uri: mongodb://localhost:27017
+  database: dragon
+  collection: sessions
+
+auth:
+  secret: change-this-secret-key
+  token_hours: 24
+
+operators:
+  - username: admin
+    password: dragon
+    role: admin

@@ -113,6 +113,7 @@ typedef struct { uint8_t data[WIRE_FRAME_SIZE]; } FrameSlot;
 typedef struct {
     FrameSlot       slots[HTTPS_QUEUE_SLOTS];
     int             head, tail, count;
+    volatile int    closed;      /* set to 1 to unblock all waiters */
     pthread_mutex_t mu;
     pthread_cond_t  not_empty;
     pthread_cond_t  not_full;
@@ -131,12 +132,14 @@ static void fq_destroy(FrameQueue *q) {
 }
 static int fq_push(FrameQueue *q, const uint8_t *frame) {
     pthread_mutex_lock(&q->mu);
+    if (q->closed) { pthread_mutex_unlock(&q->mu); return -1; }
     if (q->count == HTTPS_QUEUE_SLOTS) {
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 10;
-        while (q->count == HTTPS_QUEUE_SLOTS)
+        while (q->count == HTTPS_QUEUE_SLOTS && !q->closed)
             if (pthread_cond_timedwait(&q->not_full, &q->mu, &ts) == ETIMEDOUT) {
                 pthread_mutex_unlock(&q->mu); return -1;
             }
+        if (q->closed) { pthread_mutex_unlock(&q->mu); return -1; }
     }
     memcpy(q->slots[q->tail].data, frame, WIRE_FRAME_SIZE);
     q->tail = (q->tail + 1) % HTTPS_QUEUE_SLOTS;
@@ -147,6 +150,7 @@ static int fq_push(FrameQueue *q, const uint8_t *frame) {
 }
 static int fq_pop(FrameQueue *q, uint8_t *frame, int timeout_ms) {
     pthread_mutex_lock(&q->mu);
+    if (q->closed) { pthread_mutex_unlock(&q->mu); return -1; }
     if (q->count == 0) {
         if (timeout_ms == 0) { pthread_mutex_unlock(&q->mu); return -1; }
         struct timespec ts;
@@ -156,12 +160,13 @@ static int fq_pop(FrameQueue *q, uint8_t *frame, int timeout_ms) {
             ts.tv_nsec += (timeout_ms % 1000) * 1000000L;
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
         }
-        while (q->count == 0) {
+        while (q->count == 0 && !q->closed) {
             int r = (timeout_ms > 0)
                   ? pthread_cond_timedwait(&q->not_empty, &q->mu, &ts)
                   : pthread_cond_wait(&q->not_empty, &q->mu);
             if (r == ETIMEDOUT) { pthread_mutex_unlock(&q->mu); return -1; }
         }
+        if (q->closed) { pthread_mutex_unlock(&q->mu); return -1; }
     }
     memcpy(frame, q->slots[q->head].data, WIRE_FRAME_SIZE);
     q->head = (q->head + 1) % HTTPS_QUEUE_SLOTS;
@@ -364,13 +369,33 @@ static void *https_worker_thread(void *arg)
                     v->next = ls->clients; ls->clients = v;
                 }
             } else {
-                /* Reconnaction */
-                pthread_mutex_lock(&conn->rx_q.mu);
-                conn->rx_q.head = conn->rx_q.tail = conn->rx_q.count = 0;
-                pthread_mutex_unlock(&conn->rx_q.mu);
-                pthread_mutex_lock(&conn->tx_q.mu);
-                conn->tx_q.head = conn->tx_q.tail = conn->tx_q.count = 0;
-                pthread_mutex_unlock(&conn->tx_q.mu);
+                /* Reconnection: kill old conn and create a fresh one.
+                 * The old handle_connection thread may still be blocking
+                 * in fq_pop(rx_q); reusing the same conn would wake it
+                 * and cause a race.  Instead we create a brand-new conn
+                 * and let the old one die.                              */
+                transport_conn_t *old_conn = conn;
+                old_conn->running = 0;
+                old_conn->rx_q.closed = 1;
+                old_conn->tx_q.closed = 1;
+                pthread_cond_broadcast(&old_conn->rx_q.not_empty);
+                pthread_cond_broadcast(&old_conn->tx_q.not_empty);
+
+                conn = calloc(1, sizeof *conn);
+                if (!conn) {
+                    pthread_mutex_unlock(&ls->mu);
+                    goto cleanup;
+                }
+                fq_init(&conn->rx_q);
+                fq_init(&conn->tx_q);
+                conn->addr    = caddr;
+                conn->running = 1;
+                pthread_mutex_init(&conn->hs_mu, NULL);
+                pthread_cond_init(&conn->hs_cond, NULL);
+
+                /* Update VConn to point to the new conn */
+                for (VConn *v = ls->clients; v; v = v->next)
+                    if (v->conn == old_conn) { v->conn = conn; break; }
             }
             uint8_t padded[WIRE_FRAME_SIZE] = {0};
             memcpy(padded, req.body, 32);
@@ -621,11 +646,12 @@ static int https_srv_poll(transport_conn_t *conn, int timeout_ms)
     ts.tv_sec  += ms / 1000;
     ts.tv_nsec += (ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    while (conn->rx_q.count == 0)
+    while (conn->rx_q.count == 0 && !conn->rx_q.closed)
         if (pthread_cond_timedwait(&conn->rx_q.not_empty,
                                     &conn->rx_q.mu, &ts) == ETIMEDOUT) {
             pthread_mutex_unlock(&conn->rx_q.mu); return 0;
         }
+    if (conn->rx_q.closed) { pthread_mutex_unlock(&conn->rx_q.mu); return -1; }
     pthread_mutex_unlock(&conn->rx_q.mu);
     return 1;
 }
@@ -634,6 +660,8 @@ static void https_srv_close(transport_conn_t *conn)
 {
     if (!conn) return;
     conn->running = 0;
+    conn->rx_q.closed = 1;
+    conn->tx_q.closed = 1;
     pthread_cond_broadcast(&conn->rx_q.not_empty);
     pthread_cond_broadcast(&conn->tx_q.not_empty);
 

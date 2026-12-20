@@ -84,6 +84,7 @@ typedef struct { uint8_t data[WIRE_FRAME_SIZE]; } SrvFrameSlot;
 typedef struct {
     SrvFrameSlot     slots[32];
     int              head, tail, count;
+    volatile int     closed;        /* set to 1 to unblock all waiters */
     CRITICAL_SECTION mu;
     HANDLE           not_empty;
     HANDLE           not_full;
@@ -101,8 +102,10 @@ static void sfq_destroy(SrvFrameQueue *q) {
     if (q->not_full)  CloseHandle(q->not_full);
 }
 static int sfq_push(SrvFrameQueue *q, const uint8_t *frame) {
+    if (q->closed) return -1;
     if (WaitForSingleObject(q->not_full, 10000) == WAIT_TIMEOUT) return -1;
     EnterCriticalSection(&q->mu);
+    if (q->closed) { LeaveCriticalSection(&q->mu); return -1; }
     memcpy(q->slots[q->tail].data, frame, WIRE_FRAME_SIZE);
     q->tail = (q->tail + 1) % 32;
     q->count++;
@@ -112,9 +115,10 @@ static int sfq_push(SrvFrameQueue *q, const uint8_t *frame) {
     return 0;
 }
 static int sfq_pop(SrvFrameQueue *q, uint8_t *frame, DWORD timeout_ms) {
+    if (q->closed) return -1;
     if (WaitForSingleObject(q->not_empty, timeout_ms) == WAIT_TIMEOUT) return -1;
     EnterCriticalSection(&q->mu);
-    if (q->count == 0) { LeaveCriticalSection(&q->mu); return -1; }
+    if (q->closed || q->count == 0) { LeaveCriticalSection(&q->mu); return -1; }
     memcpy(frame, q->slots[q->head].data, WIRE_FRAME_SIZE);
     q->head = (q->head + 1) % 32;
     q->count--;
@@ -492,12 +496,33 @@ static DWORD WINAPI srv_worker_thread(LPVOID arg)
                     ls->clients = v;
                 }
             } else {
-                EnterCriticalSection(&conn->srv_rx_q.mu);
-                conn->srv_rx_q.head  = conn->srv_rx_q.tail  = conn->srv_rx_q.count  = 0;
-                LeaveCriticalSection(&conn->srv_rx_q.mu);
-                EnterCriticalSection(&conn->srv_tx_q.mu);
-                conn->srv_tx_q.head  = conn->srv_tx_q.tail  = conn->srv_tx_q.count  = 0;
-                LeaveCriticalSection(&conn->srv_tx_q.mu);
+                /* Reconnection: kill old conn and create a fresh one.
+                 * The old handle_connection thread may still be blocking
+                 * in sfq_pop(srv_rx_q); reusing the same conn would wake
+                 * it and cause a race.  Create a brand-new conn instead. */
+                transport_conn_t *old_conn = conn;
+                old_conn->running = 0;
+                old_conn->srv_rx_q.closed = 1;
+                old_conn->srv_tx_q.closed = 1;
+                SetEvent(old_conn->srv_rx_q.not_empty);
+                SetEvent(old_conn->srv_tx_q.not_empty);
+
+                conn = calloc(1, sizeof *conn);
+                if (!conn) {
+                    LeaveCriticalSection(&ls->mu);
+                    break;
+                }
+                conn->mode       = CONN_MODE_SERVER;
+                conn->fd         = s;
+                conn->ssl        = ssl;
+                conn->running    = 1;
+                sfq_init(&conn->srv_rx_q);
+                sfq_init(&conn->srv_tx_q);
+                conn->srv_hs_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+
+                /* Update VConn to point to the new conn */
+                for (SrvVConn *v = ls->clients; v; v = v->next)
+                    if (v->conn == old_conn) { v->conn = conn; break; }
             }
  
             uint8_t padded[WIRE_FRAME_SIZE] = {0};
@@ -984,12 +1009,14 @@ static int https_poll(transport_conn_t *conn, int timeout_ms)
 {
     if (!conn) return -1;
     if (conn->mode == CONN_MODE_CLIENT) return 0;
+    if (conn->srv_rx_q.closed) return -1;
     EnterCriticalSection(&conn->srv_rx_q.mu);
     int count = conn->srv_rx_q.count;
     LeaveCriticalSection(&conn->srv_rx_q.mu);
     if (count > 0) return 1;
     if (timeout_ms <= 0) return 0;
     DWORD w = WaitForSingleObject(conn->srv_rx_q.not_empty, (DWORD)timeout_ms);
+    if (conn->srv_rx_q.closed) return -1;
     return (w == WAIT_OBJECT_0) ? 1 : 0;
 }
  
@@ -1014,6 +1041,10 @@ static void https_close(transport_conn_t *conn)
         DeleteCriticalSection(&conn->send_lock);
         DeleteCriticalSection(&conn->recv_lock);
     } else {
+        conn->srv_rx_q.closed = 1;
+        conn->srv_tx_q.closed = 1;
+        SetEvent(conn->srv_rx_q.not_empty);
+        SetEvent(conn->srv_tx_q.not_empty);
         if (conn->ssl) {
             SSL_shutdown(conn->ssl);
             SSL_free(conn->ssl);
