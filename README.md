@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="gui/public/logo.png" width="200">
+</p>
+
 # Dragon C2
 
 A command and control framework written in C for offensive security research.
