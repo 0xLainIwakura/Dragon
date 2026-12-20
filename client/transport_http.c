@@ -76,6 +76,7 @@ typedef struct { uint8_t data[WIRE_FRAME_SIZE]; } SrvFrameSlot;
 typedef struct {
     SrvFrameSlot    slots[HTTP_QUEUE_SLOTS];
     int             head, tail, count;
+    volatile int    closed;      /* set to 1 to unblock all waiters */
     CRITICAL_SECTION mu;
     HANDLE          not_empty;
     HANDLE          not_full;
@@ -84,8 +85,8 @@ typedef struct {
 static void sfq_init(SrvFrameQueue *q) {
     memset(q, 0, sizeof *q);
     InitializeCriticalSection(&q->mu);
-    q->not_empty = CreateEvent(NULL, FALSE, FALSE, NULL);
-    q->not_full  = CreateEvent(NULL, FALSE, TRUE,  NULL);
+    q->not_empty = CreateEvent(NULL, TRUE, FALSE, NULL);  /* manual-reset */
+    q->not_full  = CreateEvent(NULL, TRUE, TRUE,  NULL);  /* manual-reset, initially signaled */
 }
 static void sfq_destroy(SrvFrameQueue *q) {
     DeleteCriticalSection(&q->mu);
@@ -93,32 +94,56 @@ static void sfq_destroy(SrvFrameQueue *q) {
     if (q->not_full)  CloseHandle(q->not_full);
 }
 static int sfq_push(SrvFrameQueue *q, const uint8_t *frame) {
-    if (WaitForSingleObject(q->not_full, 10000) == WAIT_TIMEOUT)
-        return -1;
-    EnterCriticalSection(&q->mu);
-    memcpy(q->slots[q->tail].data, frame, WIRE_FRAME_SIZE);
-    q->tail = (q->tail + 1) % HTTP_QUEUE_SLOTS;
-    q->count++;
-    if (q->count < HTTP_QUEUE_SLOTS) SetEvent(q->not_full);
-    SetEvent(q->not_empty);
-    LeaveCriticalSection(&q->mu);
-    return 0;
+    for (;;) {
+        EnterCriticalSection(&q->mu);
+        if (q->closed) { LeaveCriticalSection(&q->mu); return -1; }
+        if (q->count < HTTP_QUEUE_SLOTS) {
+            memcpy(q->slots[q->tail].data, frame, WIRE_FRAME_SIZE);
+            q->tail = (q->tail + 1) % HTTP_QUEUE_SLOTS;
+            q->count++;
+            SetEvent(q->not_empty);
+            if (q->count >= HTTP_QUEUE_SLOTS) ResetEvent(q->not_full);
+            LeaveCriticalSection(&q->mu);
+            return 0;
+        }
+        ResetEvent(q->not_full);
+        LeaveCriticalSection(&q->mu);
+        if (WaitForSingleObject(q->not_full, 10000) == WAIT_TIMEOUT)
+            return -1;
+    }
 }
 static int sfq_pop(SrvFrameQueue *q, uint8_t *frame, DWORD timeout_ms) {
-    if (WaitForSingleObject(q->not_empty, timeout_ms) == WAIT_TIMEOUT)
-        return -1;
-    EnterCriticalSection(&q->mu);
-    if (q->count == 0) { LeaveCriticalSection(&q->mu); return -1; }
-    memcpy(frame, q->slots[q->head].data, WIRE_FRAME_SIZE);
-    q->head = (q->head + 1) % HTTP_QUEUE_SLOTS;
-    q->count--;
-    SetEvent(q->not_full);
-    if (q->count > 0) SetEvent(q->not_empty);
-    LeaveCriticalSection(&q->mu);
-    return 0;
+    for (;;) {
+        EnterCriticalSection(&q->mu);
+        if (q->closed) { LeaveCriticalSection(&q->mu); return -1; }
+        if (q->count > 0) {
+            memcpy(frame, q->slots[q->head].data, WIRE_FRAME_SIZE);
+            q->head = (q->head + 1) % HTTP_QUEUE_SLOTS;
+            q->count--;
+            SetEvent(q->not_full);
+            if (q->count == 0) ResetEvent(q->not_empty);
+            LeaveCriticalSection(&q->mu);
+            return 0;
+        }
+        ResetEvent(q->not_empty);
+        LeaveCriticalSection(&q->mu);
+        if (WaitForSingleObject(q->not_empty, timeout_ms) == WAIT_TIMEOUT)
+            return -1;
+    }
 }
 static int sfq_poll(SrvFrameQueue *q, DWORD timeout_ms) {
-    return (WaitForSingleObject(q->not_empty, timeout_ms) != WAIT_TIMEOUT) ? 1 : 0;
+    EnterCriticalSection(&q->mu);
+    if (q->closed) { LeaveCriticalSection(&q->mu); return -1; }
+    if (q->count > 0) { LeaveCriticalSection(&q->mu); return 1; }
+    LeaveCriticalSection(&q->mu);
+    if (timeout_ms == 0) return 0;
+    DWORD r = WaitForSingleObject(q->not_empty, timeout_ms);
+    if (r == WAIT_TIMEOUT) return 0;
+    EnterCriticalSection(&q->mu);
+    if (q->closed) { LeaveCriticalSection(&q->mu); return -1; }
+    int c = q->count;
+    LeaveCriticalSection(&q->mu);
+    return (c > 0) ? 1 : 0;
 }
 
 /* =========================================================================
@@ -289,9 +314,6 @@ static DWORD WINAPI srv_worker_thread(LPVOID arg) {
         SrvHttpRequest req; memset(&req, 0, sizeof req);
         if (srv_read_request(s, &req) != 0) { closesocket(s); return 0; }
 
-        //printf("[HTTP-SRV] received %s %s (body=%d)\n", req.method, req.path, req.body_len);
-        //printf("[HTTP-SRV] expected hs=%s data=%s\n", ls->profile.http_path_hs, ls->profile.http_path_data);
-
         transport_conn_t *conn = NULL;
         EnterCriticalSection(&ls->mu);
         for (SrvVConn *v = ls->clients; v; v = v->next)
@@ -310,13 +332,36 @@ static DWORD WINAPI srv_worker_thread(LPVOID arg) {
                 SrvVConn *v = malloc(sizeof *v);
                 if (v) { v->addr = caddr; v->conn = conn; v->next = ls->clients; ls->clients = v; }
             } else {
-                /* Reconnect: clean out the queues */
-                EnterCriticalSection(&conn->srv_rx_q.mu);
-                conn->srv_rx_q.head = conn->srv_rx_q.tail = conn->srv_rx_q.count = 0;
-                LeaveCriticalSection(&conn->srv_rx_q.mu);
-                EnterCriticalSection(&conn->srv_tx_q.mu);
-                conn->srv_tx_q.head = conn->srv_tx_q.tail = conn->srv_tx_q.count = 0;
-                LeaveCriticalSection(&conn->srv_tx_q.mu);
+                /* Reconnection: kill old conn and create a fresh one.
+                 * The old handle_connection thread may still be blocking
+                 * in sfq_pop(srv_rx_q); reusing the same conn would wake
+                 * it and cause a race.  Instead we create a brand-new conn
+                 * and let the old one die.                                */
+                transport_conn_t *old_conn = conn;
+                old_conn->srv_running = 0;
+                old_conn->srv_rx_q.closed = 1;
+                old_conn->srv_tx_q.closed = 1;
+                SetEvent(old_conn->srv_rx_q.not_empty);
+                SetEvent(old_conn->srv_rx_q.not_full);
+                SetEvent(old_conn->srv_tx_q.not_empty);
+                SetEvent(old_conn->srv_tx_q.not_full);
+
+                conn = calloc(1, sizeof *conn);
+                if (!conn) {
+                    LeaveCriticalSection(&ls->mu);
+                    closesocket(s);
+                    return 0;
+                }
+                conn->mode = CONN_MODE_SERVER;
+                sfq_init(&conn->srv_rx_q);
+                sfq_init(&conn->srv_tx_q);
+                conn->srv_addr    = caddr;
+                conn->srv_running = 1;
+                conn->srv_hs_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+
+                /* Update VConn to point to the new conn */
+                for (SrvVConn *v = ls->clients; v; v = v->next)
+                    if (v->conn == old_conn) { v->conn = conn; break; }
             }
             uint8_t padded[WIRE_FRAME_SIZE] = {0};
             memcpy(padded, req.body, 32);
@@ -534,9 +579,9 @@ static int http_send(transport_conn_t *conn, const uint8_t *buf, size_t len) {
 
     BOOL ok = WinHttpSendRequest(h_req, HTTP_CONTENT_TYPE, (DWORD)-1L, send_buf, send_len, send_len, 0);
     if (!ok || !WinHttpReceiveResponse(h_req, NULL)) {
-        WinHttpCloseHandle(h_req); 
+        WinHttpCloseHandle(h_req);
         if (padded) free(padded);
-        LeaveCriticalSection(&conn->send_lock); 
+        LeaveCriticalSection(&conn->send_lock);
         return -1;
     }
 
@@ -701,6 +746,12 @@ static void http_close(transport_conn_t *conn) {
     if (!conn) return;
     if (conn->mode == CONN_MODE_SERVER) {
         conn->srv_running = 0;
+        conn->srv_rx_q.closed = 1;
+        conn->srv_tx_q.closed = 1;
+        SetEvent(conn->srv_rx_q.not_empty);
+        SetEvent(conn->srv_rx_q.not_full);
+        SetEvent(conn->srv_tx_q.not_empty);
+        SetEvent(conn->srv_tx_q.not_full);
         sfq_destroy(&conn->srv_rx_q);
         sfq_destroy(&conn->srv_tx_q);
         if (conn->srv_hs_event) CloseHandle(conn->srv_hs_event);

@@ -332,12 +332,14 @@ static void *https_worker_thread(void *arg)
     struct sockaddr_in caddr = {0};
     socklen_t clen = sizeof caddr;
     getpeername(fd, (struct sockaddr*)&caddr, &clen);
+
+    transport_conn_t *conn = NULL;
  
     while (1) {
         HttpsRequest req; memset(&req, 0, sizeof req);
         if (https_read_request(ssl, &req) != 0) goto cleanup;
  
-        transport_conn_t *conn = NULL;
+        
  
         pthread_mutex_lock(&ls->mu);
         for (VConn *v = ls->clients; v; v = v->next)
@@ -379,7 +381,9 @@ static void *https_worker_thread(void *arg)
                 old_conn->rx_q.closed = 1;
                 old_conn->tx_q.closed = 1;
                 pthread_cond_broadcast(&old_conn->rx_q.not_empty);
+                pthread_cond_broadcast(&old_conn->rx_q.not_full);
                 pthread_cond_broadcast(&old_conn->tx_q.not_empty);
+                pthread_cond_broadcast(&old_conn->tx_q.not_full);
 
                 conn = calloc(1, sizeof *conn);
                 if (!conn) {
@@ -470,6 +474,16 @@ static void *https_worker_thread(void *arg)
     }
  
 cleanup:
+    /* Poison queues so the protocol layer unblocks */
+    if (conn) {
+        conn->running = 0;
+        conn->rx_q.closed = 1;
+        conn->tx_q.closed = 1;
+        pthread_cond_broadcast(&conn->rx_q.not_empty);
+        pthread_cond_broadcast(&conn->rx_q.not_full);
+        pthread_cond_broadcast(&conn->tx_q.not_empty);
+        pthread_cond_broadcast(&conn->tx_q.not_full);
+    }
     SSL_shutdown(ssl);
     SSL_free(ssl);
     close(fd);
@@ -663,7 +677,9 @@ static void https_srv_close(transport_conn_t *conn)
     conn->rx_q.closed = 1;
     conn->tx_q.closed = 1;
     pthread_cond_broadcast(&conn->rx_q.not_empty);
+    pthread_cond_broadcast(&conn->rx_q.not_full);
     pthread_cond_broadcast(&conn->tx_q.not_empty);
+    pthread_cond_broadcast(&conn->tx_q.not_full);
 
     pthread_mutex_lock(&g_listeners_mu);
     for (int i = 0; i < g_nlisteners; i++) {

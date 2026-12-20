@@ -505,7 +505,9 @@ static DWORD WINAPI srv_worker_thread(LPVOID arg)
                 old_conn->srv_rx_q.closed = 1;
                 old_conn->srv_tx_q.closed = 1;
                 SetEvent(old_conn->srv_rx_q.not_empty);
+                SetEvent(old_conn->srv_rx_q.not_full);
                 SetEvent(old_conn->srv_tx_q.not_empty);
+                SetEvent(old_conn->srv_tx_q.not_full);
 
                 conn = calloc(1, sizeof *conn);
                 if (!conn) {
@@ -591,6 +593,21 @@ static DWORD WINAPI srv_worker_thread(LPVOID arg)
             srv_respond(ssl, 404, NULL, 0);
             break;
         }
+    }
+ 
+    /* Poison queues so the protocol layer unblocks.
+     * CRITICAL: nullify ssl/fd BEFORE SetEvent, otherwise https_close
+     * races and double-frees the SSL object. */
+    if (conn) {
+        conn->running = 0;
+        conn->ssl = NULL;
+        conn->fd  = INVALID_SOCKET;
+        conn->srv_rx_q.closed = 1;
+        conn->srv_tx_q.closed = 1;
+        SetEvent(conn->srv_rx_q.not_empty);
+        SetEvent(conn->srv_rx_q.not_full);
+        SetEvent(conn->srv_tx_q.not_empty);
+        SetEvent(conn->srv_tx_q.not_full);
     }
  
     SSL_shutdown(ssl);
@@ -1044,7 +1061,9 @@ static void https_close(transport_conn_t *conn)
         conn->srv_rx_q.closed = 1;
         conn->srv_tx_q.closed = 1;
         SetEvent(conn->srv_rx_q.not_empty);
+        SetEvent(conn->srv_rx_q.not_full);
         SetEvent(conn->srv_tx_q.not_empty);
+        SetEvent(conn->srv_tx_q.not_full);
         if (conn->ssl) {
             SSL_shutdown(conn->ssl);
             SSL_free(conn->ssl);
