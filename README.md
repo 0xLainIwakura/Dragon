@@ -10,6 +10,13 @@ Server and teamserver run on Linux. Client runs on Windows. Operator GUI is cros
 
 > **Disclaimer:** This tool is for authorized security testing and educational purposes only. The author is not responsible for any misuse. Always get written permission before testing on systems you do not own.
 
+## Screenshots
+
+![Login](screenshots/login.png)
+![Graph](screenshots/network.png)
+![Terminal](screenshots/terminal.png)
+![Profile](screenshots/profile.png)
+
 ## Features
 
 - Multi-level client chaining (with mixed transports and different profiles)
